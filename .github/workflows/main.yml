@@ -1,0 +1,159 @@
+name: Build C2000MAX UI theme (ImmortalWrt 25.12 SDK)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk_version:
+        description: 'ImmortalWrt SDK version - must match target firmware version line'
+        required: true
+        default: '25.12.2'
+        type: choice
+        options:
+          - '25.12.2'
+          - '25.12.1'
+          - '25.12.0'
+      sdk_target:
+        description: 'SDK target (C2000MAX is mediatek/filogic, aarch64_cortex-a53)'
+        required: true
+        default: 'mediatek/filogic'
+        type: choice
+        options:
+          - 'mediatek/filogic'
+      theme_ref:
+        description: 'Theme git ref to build (blank = the ref that triggered this workflow)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c2000max-ui-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout theme source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.theme_ref || github.ref }}
+          path: theme
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential zstd git python3 python3-pip rsync \
+            libncurses-dev cpio unzip wget curl file
+
+      - name: Resolve SDK artifact
+        id: sdk
+        run: |
+          set -e
+          target="${{ inputs.sdk_target }}"
+          slug="${target//\//-}"
+          version="${{ inputs.sdk_version }}"
+          file="immortalwrt-sdk-${version}-${slug}_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+          url="https://downloads.immortalwrt.org/releases/${version}/targets/${target}/${file}"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "key=immortalwrt-sdk-${version}-${slug}-gcc14.3.0-v1" >> "$GITHUB_OUTPUT"
+          echo "SDK: $url"
+
+      - name: Cache SDK archive
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: sdk.tar.zst
+          key: ${{ steps.sdk.outputs.key }}
+
+      - name: Download SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          echo "Downloading ${{ steps.sdk.outputs.url }}"
+          wget --show-progress -O sdk.tar.zst "${{ steps.sdk.outputs.url }}"
+          test -s sdk.tar.zst
+
+      - name: Extract SDK
+        run: |
+          set -e
+          tar --zstd -xf sdk.tar.zst
+          mv immortalwrt-sdk-* sdk
+          test -f sdk/Makefile
+
+      - name: Install LuCI feeds
+        working-directory: sdk
+        run: |
+          set -e
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          test -f feeds/luci/luci.mk
+
+      - name: Install theme source into SDK
+        run: |
+          set -e
+          pkg="sdk/package/custom/luci-theme-c2000max-ui"
+          mkdir -p "$pkg"
+          cp -a theme/Makefile theme/htdocs theme/root theme/ucode "$pkg/"
+          # Normalize permissions (the repo may be checked out from Windows).
+          find "$pkg" -type d -exec chmod 0755 {} +
+          find "$pkg" -type f -exec chmod 0644 {} +
+          chmod 0755 \
+            "$pkg/root/etc/init.d/c2000max-wallpaper" \
+            "$pkg/root/usr/libexec/c2000max-bing" \
+            "$pkg/root/www/cgi-bin/c2000max-wallpaper" \
+            "$pkg/root/etc/uci-defaults/95-c2000max-ui"
+
+      - name: Build theme package
+        working-directory: sdk
+        run: |
+          set -o pipefail
+          : > ../build.log
+          make defconfig 2>&1 | tee -a ../build.log
+          make CONFIG_PACKAGE_luci-theme-c2000max-ui=m \
+               package/custom/luci-theme-c2000max-ui/compile \
+               -j"$(nproc)" V=s 2>&1 | tee -a ../build.log
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          {
+            echo "## Build failed"
+            echo ""
+            echo "Last 120 lines of build.log:"
+            echo '```text'
+            if [ -f build.log ]; then tail -n 120 build.log; else echo "(build.log not produced)"; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect APK
+        id: collect
+        run: |
+          set -e
+          mkdir -p artifacts
+          apk="$(find sdk/bin/packages -name 'luci-theme-c2000max-ui-*.apk' -print -quit 2>/dev/null || true)"
+          test -n "$apk"
+          cp "$apk" artifacts/
+          echo "apk=$(basename "$apk")" >> "$GITHUB_OUTPUT"
+          echo "Built: $(basename "$apk")"
+          ls -lh artifacts/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-theme-c2000max-ui-apk
+          path: artifacts/*.apk
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
